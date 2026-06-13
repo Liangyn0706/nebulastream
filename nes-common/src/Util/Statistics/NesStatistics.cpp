@@ -16,11 +16,19 @@ void NesStatistics::start(StatisticsWorkerType type, const std::string& filePath
         return;
     }
     running = true;
+
+    std::cout << "Opening stats file: "
+          << filePath
+          << std::endl;
+
     outFile.open(filePath, std::ios::app);
     if(!outFile.is_open()){
         std::cout << "Could not open file \n";
         return;
     }
+
+    std::cout << "Stats file opened successfully\n";
+
     if(type == StatisticsWorkerType::Buffered){
         workThread = std::thread(&NesStatistics::workStatsQueue, this);
     } else if(type == StatisticsWorkerType::Chunked){
@@ -117,6 +125,9 @@ void NesStatistics::workStatsQueueChunked() {
 
         if(!batch.empty()){
             for (const auto& event : batch) {
+                std::cout << "[WORKER] "
+                          << event->toCSV()
+                          << std::endl;
                 outFile << event->toCSV() << "\n";
             }
             outFile.flush();
