@@ -15,24 +15,26 @@ void NesStatistics::start(StatisticsWorkerType type, const std::string& filePath
     if(running){
         return;
     }
+
+    // clear previous stores
+    rollingStore.wlock()->clear();
+
     running = true;
-
-    std::cout << "Opening stats file: "
-          << filePath
-          << std::endl;
-
-    outFile.open(filePath, std::ios::app);
-    if(!outFile.is_open()){
-        std::cout << "Could not open file \n";
-        return;
+    workerType = type;
+    if(type != StatisticsWorkerType::RingBuffer){
+        outFile.open(filePath, std::ios::app);
+        if(!outFile.is_open()){
+            std::cout << "Could not open file \n";
+            return;
+        }
     }
-
-    std::cout << "Stats file opened successfully\n";
-
     if(type == StatisticsWorkerType::Buffered){
         workThread = std::thread(&NesStatistics::workStatsQueue, this);
     } else if(type == StatisticsWorkerType::Chunked){
         workThread = std::thread(&NesStatistics::workStatsQueueChunked, this);
+    } else if(type == StatisticsWorkerType::RingBuffer)
+    {
+        workThread = std::thread(&NesStatistics::workStatsRingBuffer, this);
     }
 }
 
@@ -41,8 +43,17 @@ void NesStatistics::shutdown(){
     if(!running){
         return;
     }
+
+    if (workerType == StatisticsWorkerType::RingBuffer){
+        std::cout << "\n In Memory Stats \n" << getStats() << "\n";
+    }
+
     running = false;
-    condVar.notify_one();
+    if(workerType == StatisticsWorkerType::RingBuffer){
+        ringBuffer.blockingWrite(nullptr);
+    } else {
+        condVar.notify_one();
+    }
     if (workThread.joinable()) {
         workThread.join();
     }
@@ -55,8 +66,14 @@ void NesStatistics::nesStats(std::unique_ptr<NesStatisticsEvents> event){
     if(!running){
         std::lock_guard<std::mutex> lock(statsMutex);
         if(!running){
-            start(StatisticsWorkerType::Chunked, "nes-stats-default-csv");
+            start(StatisticsWorkerType::RingBuffer, "nes-stats-default-csv");
+            //start(StatisticsWorkerType::Chunked, "nes-stats-default-csv");
         }
+    }
+
+    if(workerType == StatisticsWorkerType::RingBuffer){
+        ringBuffer.blockingWrite(std::move(event));
+        return;
     }
 
     bool wakeUpThread = false;
@@ -80,6 +97,25 @@ void NesStatistics::nesStatsSlow(std::unique_ptr<NesStatisticsEvents> event){
     outFile << event->toCSV() << std::endl;
     outFile.flush();
     outFile.close();
+}
+
+void NesStatistics::recordQueryResourceStart(QueryId queryId, QueryResourceSnapshot snapshot)
+{
+    std::lock_guard<std::mutex> lock(queryResourceSnapshotsMutex);
+    queryResourceSnapshots.insert_or_assign(queryId, snapshot);
+}
+
+std::optional<QueryResourceSnapshot> NesStatistics::consumeQueryResourceStart(QueryId queryId)
+{
+    std::lock_guard<std::mutex> lock(queryResourceSnapshotsMutex);
+    const auto it = queryResourceSnapshots.find(queryId);
+    if (it == queryResourceSnapshots.end())
+    {
+        return std::nullopt;
+    }
+    auto snapshot = it->second;
+    queryResourceSnapshots.erase(it);
+    return snapshot;
 }
 
 void NesStatistics::workStatsQueue(){
@@ -125,9 +161,6 @@ void NesStatistics::workStatsQueueChunked() {
 
         if(!batch.empty()){
             for (const auto& event : batch) {
-                std::cout << "[WORKER] "
-                          << event->toCSV()
-                          << std::endl;
                 outFile << event->toCSV() << "\n";
             }
             outFile.flush();
@@ -135,6 +168,40 @@ void NesStatistics::workStatsQueueChunked() {
         }
     }
     outFile.close();
+}
+
+void NesStatistics::workStatsRingBuffer() {
+    while (true) {
+        std::unique_ptr<NesStatisticsEvents> event;
+        ringBuffer.blockingRead(event);
+        if (!event) {
+            break;
+        }
+        rollingStore.wlock()->push(std::move(event));
+    }
+}
+
+std::string NesStatistics::getStats() const {
+    std::ostringstream oss;
+    rollingStore.rlock()->forEach([&oss](const uint64_t, const std::unique_ptr<NesStatisticsEvents>& event) {
+        if (event) {
+            oss << event->toCSV() << '\n';
+        }
+    });
+    return oss.str();
+}
+
+std::vector<RawEventData> NesStatistics::getEventsSince(uint64_t sequenceNumber) const
+{
+    std::vector<RawEventData> events;
+    rollingStore.rlock()->forEach([&events, sequenceNumber](const uint64_t seq, const std::unique_ptr<NesStatisticsEvents>& event)
+    {
+        if (event && seq >= sequenceNumber)
+        {
+            events.push_back({seq, event->getTimestamp(), event->getQueryId(), event->getMetricValue(), event->getEventType()});
+        }
+    });
+    return events;
 }
 
 }
